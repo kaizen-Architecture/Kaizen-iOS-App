@@ -176,96 +176,201 @@ public final class AIStudioStore {
         generatedLuaCode = ""
     }
 
-    /// Contrato global `kaizen-mangal v1.2+`:
-    /// - `Http.client()` primario con TLS/HTTP2 impersonation y cookie jar compartido.
-    /// - Fallback lazy a `Headless.browser()` únicamente ante 403/503 o cuerpo vacío,
-    ///   con `browser:sync_cookies()` y `page:close()`.
-    /// - Arrays 1-based contiguos mediante `table.insert(...)`.
+    /// Contrato global `kaizen-mangal v1.1+` (alineado con el prompt del gateway e `IA_Scrapper_Prompt.txt`):
+    /// - Módulos cargados con `safe_require` (sin `require` no existen `Html`, `Http`, `Headless`...).
+    /// - `Http.client()` primario con TLS/HTTP2 impersonation y cookie jar compartido; `Referer` vía `request:header_set`.
+    /// - Fallback lazy a `Headless.browser()` ante respuesta no 2xx, cuerpo vacío o reto Cloudflare,
+    ///   con `b:sync_cookies()` y `page:close()` protegidos para seguir funcionando en `mangal 4.0.6`.
+    /// - Arrays 1-based contiguos mediante `#t + 1`; cada página incluye `index` (obligatorio en el motor).
     public static func buildKaizenMangalTemplate(baseURL: String, forceHeadlessFallback: Bool) -> String {
-        let clientLine = forceHeadlessFallback
-            ? "    -- Headless fallback prioritized after server 403/503 diagnostics"
-            : "    -- Primary resilient HTTP client (TLS/HTTP2 impersonation + shared cookie jar)"
+        let headlessLine = forceHeadlessFallback
+            ? "ForceHeadless = true -- Headless prioritized after server 403/503 diagnostics"
+            : "ForceHeadless = false -- Primary resilient HTTP client (TLS/HTTP2 impersonation + shared cookie jar)"
         return """
-        -- Kaizen Core (kaizen-mangal v1.2+) Lua Scraper
-        local Base = "\(baseURL)"
-        local Client = Http.client()
+        --------------------------------------
+        -- Kaizen Core (kaizen-mangal v1.1+) Lua Scraper
+        -- @url \(baseURL)
+        -- @author Kaizen AI
+        --------------------------------------
 
-        local function fetchHTML(url)
-        \(clientLine)
-            local req = Http.request("GET", url)
-            req:header("Referer", Base .. "/")
-            local res, err = Client:do_request(req)
-            if not err and res and res.status == 200 and res.body and #res.body > 0 then
-                return res.body
-            end
-
-            -- Lazy headless fallback only on 403/503 or empty body
-            if err or not res or res.status == 403 or res.status == 503 or not res.body or #res.body == 0 then
-                local browser = Headless.browser()
-                local page = browser:page()
-                page:navigate(url)
-                page:wait_load()
-                local html = page:html()
-                browser:sync_cookies()
-                page:close()
-                return html or ""
-            end
-            return ""
+        ----- IMPORTS -----
+        local function safe_require(module)
+            local ok, res = pcall(require, module)
+            if ok then return res end
+            return nil
         end
 
-        function SearchManga(query)
-            local html = fetchHTML(Base .. "/?s=" .. query)
-            local doc = Html.parse(html)
-            local mangas = {}
-            doc:find(".manga-card, article"):each(function(_, el)
-                local link = el:find("a"):first()
-                local title = link:attr("title")
-                if not title or title == "" then
-                    title = el:find(".title, h2, h3"):first():text()
+        Html = safe_require("html")
+        Http = safe_require("http")
+        HttpUtil = safe_require("http_util")
+        Headless = safe_require("headless")
+        Time = safe_require("time")
+        --- END IMPORTS ---
+
+        ----- VARIABLES -----
+        Client = Http and Http.client()
+        Base = "\(baseURL)"
+        Delay = 2
+        Browser = nil
+        \(headlessLine)
+
+        local function getBrowser()
+            if Browser then return Browser end
+            if Headless and Headless.browser then
+                local ok, b = pcall(function() return Headless.browser() end)
+                if ok and b then
+                    Browser = b
+                    return Browser
                 end
-                local url = link:attr("href")
-                if title and title ~= "" and url and url ~= "" then
-                    table.insert(mangas, {
-                        name = title,
-                        url = url
-                    })
+            end
+            return nil
+        end
+        --- END VARIABLES ---
+
+        ----- HELPERS -----
+        function trim(s)
+            if not s then return "" end
+            return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+        end
+
+        function Reverse(t)
+            local n = #t
+            local i = 1
+            while i < n do
+                t[i], t[n] = t[n], t[i]
+                i = i + 1
+                n = n - 1
+            end
+            return t
+        end
+
+        function safe_attr(elem, attr)
+            if not elem then return nil end
+            local val = elem:attr(attr)
+            if val and val ~= "" then return val end
+            return nil
+        end
+
+        function normalize_url(url)
+            if not url or url == "" then return "" end
+            if url:sub(1, 2) == "//" then return "https:" .. url end
+            if url:sub(1, 1) == "/" then return Base .. url end
+            if not url:find("^https?://") then return Base .. "/" .. url end
+            return url
+        end
+
+        function escape_query(q)
+            if HttpUtil and HttpUtil.query_escape then return HttpUtil.query_escape(q) end
+            return (string.gsub(q, " ", "+"))
+        end
+
+        local function isChallengeOrEmpty(body)
+            if not body or body == "" then return true end
+            local lower = string.lower(body)
+            if lower:find("<title>just a moment...</title>", 1, true) then return true end
+            if lower:find("cf-browser-verification", 1, true) then return true end
+            if lower:find("_cf_chl_opt", 1, true) then return true end
+            return false
+        end
+
+        function getBody(url, forceHeadless)
+            local body = ""
+
+            -- 1. Resilient HTTP client first (TLS impersonation, shared cookie jar, challenge solving).
+            if not forceHeadless and not ForceHeadless and Client and Http then
+                local ok, res = pcall(function()
+                    local request = Http.request("GET", url)
+                    if request.header_set then
+                        request:header_set("Referer", Base .. "/")
+                    end
+                    return Client:do_request(request)
+                end)
+                local okStatus = ok and res and (res.code == nil or (res.code >= 200 and res.code < 300))
+                if okStatus and res.body and not isChallengeOrEmpty(res.body) then
+                    return res.body
+                end
+            end
+
+            -- 2. Lazy Headless fallback for JS-rendered DOM, non-2xx responses or unsolved challenges.
+            local b = getBrowser()
+            if b and b.page then
+                local page = nil
+                pcall(function()
+                    page = b:page()
+                    page:navigate(url)
+                    page:waitLoad()
+                    if Time and Time.sleep then Time.sleep(Delay) end
+                    body = page:html() or ""
+                    if b.sync_cookies then
+                        pcall(function() b:sync_cookies() end)
+                    end
+                end)
+                if page and page.close then
+                    pcall(function() page:close() end)
+                end
+            end
+
+            return body
+        end
+        --- END HELPERS ---
+
+        ----- MAIN -----
+        function SearchManga(query)
+            local body = getBody(Base .. "/?s=" .. escape_query(query))
+            if not body or body == "" then return {} end
+            local doc = Html.parse(body)
+
+            local mangas = {}
+            doc:find(".manga-card, .c-tabs-item__content, .page-item-detail, article"):each(function(_, el)
+                local link = el:find("h3 a, h2 a, .title a, a"):first()
+                if link then
+                    local href = safe_attr(link, "href")
+                    local name = trim(safe_attr(link, "title") or link:text())
+                    if name == "" then
+                        local titleEl = el:find(".title, h2, h3"):first()
+                        if titleEl then name = trim(titleEl:text()) end
+                    end
+                    if href and name ~= "" then
+                        mangas[#mangas + 1] = { name = name, url = normalize_url(href) }
+                    end
                 end
             end)
             return mangas
         end
 
         function MangaChapters(mangaURL)
-            local html = fetchHTML(mangaURL)
-            local doc = Html.parse(html)
+            local body = getBody(mangaURL)
+            if not body or body == "" then return {} end
+            local doc = Html.parse(body)
+
             local chapters = {}
-            doc:find(".chapter-item a, ul.chapters li a"):each(function(_, el)
-                local name = el:text()
-                local url = el:attr("href")
-                if name and name ~= "" and url and url ~= "" then
-                    table.insert(chapters, {
-                        name = name,
-                        url = url
-                    })
+            doc:find(".wp-manga-chapter a, .chapter-item a, ul.chapters li a"):each(function(_, el)
+                local href = safe_attr(el, "href")
+                local name = trim(el:text())
+                if href and name ~= "" then
+                    chapters[#chapters + 1] = { name = name, url = normalize_url(href) }
                 end
             end)
+            -- Most sites list newest first; return oldest -> newest.
+            Reverse(chapters)
             return chapters
         end
 
         function ChapterPages(chapterURL)
-            local html = fetchHTML(chapterURL)
-            local doc = Html.parse(html)
+            local body = getBody(chapterURL)
+            if not body or body == "" then return {} end
+            local doc = Html.parse(body)
+
             local pages = {}
-            doc:find(".page-image img, .reading-content img"):each(function(_, el)
-                local src = el:attr("data-src")
-                if not src or src == "" then
-                    src = el:attr("src")
-                end
-                if src and src ~= "" then
-                    table.insert(pages, { url = src })
+            doc:find("img.wp-manga-chapter-img, .page-image img, .reading-content img"):each(function(_, el)
+                local src = safe_attr(el, "data-src") or safe_attr(el, "src")
+                if src and not src:find("loading") and not src:find("logo") and not src:find("icon") then
+                    pages[#pages + 1] = { index = #pages + 1, url = normalize_url(trim(src)) }
                 end
             end)
             return pages
         end
+        --- END MAIN ---
         """
     }
 }
