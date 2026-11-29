@@ -129,9 +129,20 @@ final class BatchAndCoreModelsTests: XCTestCase {
         XCTAssertTrue(lua.contains("function ChapterPages(chapterURL)"))
         XCTAssertTrue(lua.contains("Http.client()"))
         XCTAssertTrue(lua.contains("Headless.browser()"))
-        XCTAssertTrue(lua.contains("browser:sync_cookies()"))
+        XCTAssertTrue(lua.contains("safe_require(\"html\")"))
+        XCTAssertTrue(lua.contains("request:header_set(\"Referer\""))
+        XCTAssertTrue(lua.contains("page:waitLoad()"))
+        XCTAssertTrue(lua.contains("b:sync_cookies()"))
         XCTAssertTrue(lua.contains("page:close()"))
-        XCTAssertTrue(lua.contains("table.insert("))
+        XCTAssertTrue(lua.contains("index = #pages + 1"))
+        XCTAssertTrue(lua.contains("ForceHeadless = false"))
+        // Methods that do not exist in kaizen-mangal must never be emitted.
+        XCTAssertFalse(lua.contains("req:header("))
+        XCTAssertFalse(lua.contains("wait_load"))
+        XCTAssertFalse(lua.contains("res.status"))
+
+        let repaired = AIStudioStore.buildKaizenMangalTemplate(baseURL: "https://example.org", forceHeadlessFallback: true)
+        XCTAssertTrue(repaired.contains("ForceHeadless = true"))
     }
 
     func testMangaBetterSourceScanStatusDecoding() throws {
